@@ -27,9 +27,10 @@
     dumped: false,
     savedThisTest: false,
     keepAwake: false,
-    // Stall watchdog (#8): dataAt is the newest datum the app has, seenAt is when
-    // we first saw that value, so "silence" is measured on our own clock.
-    dataAt: 0,
+    // Stall watchdog (#8): dataAt fingerprints everything the app has received
+    // (see dataToken), seenAt is when we first saw that fingerprint, so
+    // "silence" is measured on our own clock.
+    dataAt: '',
     seenAt: 0,
     salvaged: false,
     recoveries: 0,
@@ -37,6 +38,15 @@
     exportPending: false,
     disconnectDeadline: 0,
     reconnectingSince: 0,
+    // Upstream runs its own reconnect now and reports it through
+    // subscribeRecovery; recoverySub is our subscription to that signal.
+    upstreamRecovering: false,
+    upstreamRecoveringSince: 0,
+    recoverySub: null,
+    recoveryHost: null,
+    // When the controller vanishes mid-test (a reload unmounts it), we hold the
+    // keep-awake assertion rather than dropping it; this is when that started.
+    keepAwakeUnknownSince: 0,
   };
 
   // A running test that has gone this long without a single packet is stalled.
@@ -61,6 +71,11 @@
   // app should have reached on its own. Observed on a real dock; see #8.
   const DISCONNECT_TIMEOUT_MS = 5000;
   const RECONNECTING_TIMEOUT_MS = 30000;
+  // How long upstream's own recovery is allowed to run before we override it.
+  // Generous on purpose: its recovery re-runs the device handshake and is the
+  // path that keeps a running test's curve, so interrupting a working one costs
+  // more than waiting out a failing one.
+  const UPSTREAM_RECOVERY_CEILING_MS = 180000;
 
   // Upstream reports connection failures with alert(), which blocks the renderer
   // thread outright: while a dialog is up our tick stops, the stall watchdog stops,
@@ -104,6 +119,60 @@
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+
+  // --- finding upstream's internals without naming them ------------------
+  //
+  // Upstream's build mangles every property name that is not part of its public
+  // surface, and the mangled names change between releases: across the three
+  // snapshots on the `mirror` branch, the BLE write characteristic moved
+  // me -> be and test-view's selected-kit property rt -> ot, while the ones we
+  // had hard-coded in August (bluetoothDevice, notificationCharacteristic,
+  // writerRoutine, broadcastConnectionStatus, _kitConfig, _lastSampleTime) were
+  // renamed out from under us altogether -- silently, since each lookup simply
+  // returned undefined. So where a name is not public, recognise the object by
+  // its shape instead. Every predicate below keys on a Web Bluetooth API member
+  // or a method upstream exposes deliberately, never on a minified name.
+  function findOwn(obj, predicate) {
+    if (!obj) return null;
+    for (const key of Object.keys(obj)) {
+      let value;
+      try {
+        value = obj[key];
+      } catch {
+        continue; // a getter that throws while the link is down
+      }
+      if (value && predicate(value)) return value;
+    }
+    return null;
+  }
+
+  // The BluetoothDevice: the only thing on the transport carrying a GATT server.
+  const gattOf = (pl) => {
+    const dev = findOwn(pl, (v) => v.gatt && typeof v.gatt.disconnect === 'function');
+    return dev ? dev.gatt : null;
+  };
+  // The notify characteristic. Every BluetoothRemoteGATTCharacteristic carries
+  // stopNotifications(), the write one included, so discriminate on the GATT
+  // properties the spec exposes and only fall back to shape if a stub lacks them.
+  const isChar = (v) => typeof v.stopNotifications === 'function' && typeof v.startNotifications === 'function';
+  const notifyCharOf = (pl) =>
+    findOwn(pl, (v) => isChar(v) && v.properties && v.properties.notify === true) ||
+    findOwn(pl, (v) => isChar(v) && !(v.properties && v.properties.write === true));
+  // An upstream "interval routine": reschedules itself until stopped.
+  const routinesOf = (pl) => {
+    const out = [];
+    if (!pl) return out;
+    for (const key of Object.keys(pl)) {
+      let v;
+      try {
+        v = pl[key];
+      } catch {
+        continue;
+      }
+      if (v && typeof v.stop === 'function' && typeof v.stopped === 'boolean' && !v.stopped) out.push(v);
+    }
+    return out;
+  };
 
   // --- individual behaviors ----------------------------------------------
   function acceptDisclaimer() {
@@ -304,14 +373,38 @@
   //
   // The controller is independent of window visibility, so this survives
   // backgrounding, unlike the app's own screen wake lock.
-  const KEEP_AWAKE_STATES = new Set([2, 4, 5]);
+  // 6=RESUMING was added upstream in October 2026, when the app learned to carry
+  // a running test across a reconnect or a restart ("Reconnecting to the running
+  // test..."). A test is in progress throughout it, so it has to keep the Mac
+  // awake: leaving it out let the machine idle-sleep during exactly the recovery
+  // that was meant to save the run (#12).
+  const KEEP_AWAKE_STATES = new Set([2, 4, 5, 6]);
+
+  // A missing controller is not evidence that no test is running: upstream's
+  // service worker reloads the page when it precaches a new release, which
+  // unmounts test-view for a second or two mid-test. Releasing the assertion on
+  // sight let the Mac sleep in that window (#12), so an unknown state holds what
+  // we already had for this long before giving up. An *explicit* idle/done state
+  // still releases immediately -- otherwise the app would never allow sleep.
+  const KEEP_AWAKE_GRACE_MS = 90000;
   // <test-view>.data is the test controller: it owns the test state, the samples
   // collected so far, and downloadJSON(). It exists from the moment a device is
   // connected and survives a disconnect, since test-view stays mounted for every
   // connection state except "not connected"/"connecting".
+  // Upstream assigns the controller to the element's own `data` in
+  // connectedCallback (`this.data = new ...(this, ...)`), so it is a plain
+  // property rather than a declared one. PM005 docks get a separate
+  // <pm005-test-view> with its own controller class, hence both names -- and we
+  // duck-type rather than trust either, because upstream's minifier mangles its
+  // private names and they drift between builds (test-view's selected-kit
+  // property moved rt -> ot between the 2026-10-31 and 2026-12-10 snapshots).
+  // Everything checked here is a name that survived mangling in all three.
   function controller() {
-    const tv = deepQuery('test-view');
-    return (tv && tv.data) || null;
+    for (const el of deepQueryAll('test-view, pm005-test-view')) {
+      const c = el.data;
+      if (c && typeof c.state === 'number' && c.testData) return c;
+    }
+    return null;
   }
   function testState() {
     const c = controller();
@@ -319,7 +412,21 @@
   }
   function updateKeepAwake() {
     const s = testState();
-    const active = s != null && KEEP_AWAKE_STATES.has(s);
+    let active = s != null && KEEP_AWAKE_STATES.has(s);
+
+    if (s == null && state.keepAwake) {
+      // Controller gone while we were holding the assertion: a reload or an
+      // unmount, not a finished test. Hold on for the grace period.
+      if (!state.keepAwakeUnknownSince) {
+        state.keepAwakeUnknownSince = Date.now();
+        log('keep-awake holding: no controller (page reload?), waiting for it to come back');
+      }
+      if (Date.now() - state.keepAwakeUnknownSince < KEEP_AWAKE_GRACE_MS) active = true;
+      else log('keep-awake grace expired with no controller; releasing');
+    } else if (s != null) {
+      state.keepAwakeUnknownSince = 0;
+    }
+
     if (active === state.keepAwake) return;
     state.keepAwake = active;
     log('keep-awake', active ? `ON (state ${s})` : `OFF (state ${s})`);
@@ -352,26 +459,29 @@
   // and its samples survive and a successful reconnect resumes the same test --
   // verified on hardware as one continuous curve across the gap.
 
-  // Newest datum the app holds. Reaction samples stamp _lastSampleTime; the
-  // temperature series carries its own timestamps and rides the same notification
-  // stream. Either one moving means packets are still arriving.
-  function lastDataAt(c) {
-    let newest = 0;
-    if (c._lastSampleTime instanceof Date) newest = c._lastSampleTime.getTime();
-    const temps = (c.testData && c.testData.temperatureSamples) || [];
+  // A token for "everything the app has received so far". Upstream's October
+  // rebuild mangled the old _lastSampleTime field away, so instead of one
+  // timestamp we fingerprint the whole collection: the newest temperature stamp
+  // plus both series' lengths. Any arriving packet moves at least one of them,
+  // and every name used here survived mangling in all three snapshots. Comparing
+  // tokens rather than times also means a clock that fails to advance cannot
+  // pass for fresh data.
+  function dataToken(c) {
+    const td = c.testData || {};
+    const temps = td.temperatureSamples || [];
     const last = temps.length ? temps[temps.length - 1].time : null;
-    if (last instanceof Date) newest = Math.max(newest, last.getTime());
-    return newest;
+    const at = last instanceof Date ? last.getTime() : typeof last === 'number' ? last : 0;
+    return `${at}:${temps.length}:${(td.samples || []).length}`;
   }
 
-  // downloadJSON() dereferences _kitConfig.name and getFirstTimestamp() (the
+  // downloadJSON() dereferences the kit's name and getFirstTimestamp() (the
   // first temperature sample) without guarding either, so refuse to call it
   // before there is something to export.
   function canExport(c) {
     return !!(
       c &&
       typeof c.downloadJSON === 'function' &&
-      c._kitConfig &&
+      c.kit &&
       c.testData &&
       c.testData.temperatureSamples &&
       c.testData.temperatureSamples.length
@@ -390,7 +500,7 @@
     }
     const meta = {
       serial: deviceSerial(),
-      testType: (c._kitConfig && c._kitConfig.name) || state.cfg.lastTestName || null,
+      testType: (c.kit && c.kit.name) || state.cfg.lastTestName || null,
       partial: c.state !== 3, // 3 = DONE; anything else is an in-progress capture
       note: reason,
     };
@@ -432,8 +542,9 @@
     // the dock resumed advertising on its own, where previously only cycling the
     // host's Bluetooth ever brought it back.
     try {
-      const gatt = pl.bluetoothDevice && pl.bluetoothDevice.gatt;
+      const gatt = gattOf(pl);
       if (gatt) gatt.disconnect();
+      else log('no GATT server found on the transport; skipping the link drop');
     } catch (err) {
       log('gatt.disconnect threw', err && err.message);
     }
@@ -488,13 +599,17 @@
       if (pl.connected()) {
         log('disconnect never completed; forcing the app into its lost-link state');
         // Do this before the reconnect replaces the reference and strands it.
-        stopRoutine(pl.writerRoutine, 'writer');
+        routinesOf(pl).forEach((r, i) => stopRoutine(r, `interval #${i}`));
         pl.isConnected = false;
-        try {
-          pl.broadcastConnectionStatus();
-        } catch (err) {
-          log('broadcast failed', err && err.message);
-        }
+        // Then tell the app, by setting the connection state it would have
+        // reached itself. August called pl.broadcastConnectionStatus() for this;
+        // that name is mangled now, and the call silently threw into our own
+        // catch, leaving a green badge over a dead link. _state is the reactive
+        // property the app renders from, it is public enough to have survived
+        // every rebuild so far, and 3 is the value whose branch draws
+        // "Connection lost" with the Reconnect button -- which is the whole
+        // point of the exercise.
+        app._state = 3;
       }
     }
 
@@ -510,6 +625,21 @@
       state.reconnectingSince = Date.now();
       return;
     }
+
+    // Since October upstream reconnects on its own and drives this very state:
+    // its recovery sets _state 2 -> 5 on start and back to 5 -> 2 when it lands.
+    // So state 5 no longer means "wedged" -- it is also what a healthy upstream
+    // recovery looks like from here, and the 30 s rule below would cancel the
+    // chooser out from under one that was about to succeed, costing the run the
+    // reconnect it was waiting for (#12). While upstream says it is working,
+    // leave it alone; only step in once it has been at it far longer than it
+    // takes to succeed, when the link really is not coming back by itself.
+    if (state.upstreamRecovering) {
+      const busyFor = Date.now() - (state.upstreamRecoveringSince || Date.now());
+      if (busyFor < UPSTREAM_RECOVERY_CEILING_MS) return;
+      log(`upstream has been recovering for ${Math.round(busyFor / 1000)}s; taking over`);
+    }
+
     if (Date.now() - state.reconnectingSince < RECONNECTING_TIMEOUT_MS) return;
     state.reconnectingSince = 0;
     log('reconnect stuck; cancelling the chooser and re-arming Reconnect');
@@ -519,11 +649,41 @@
     app._state = 3;
   }
 
+  // Upstream publishes its recovery state through subscribeRecovery (a public,
+  // unmangled method). Track it so (b) above can tell a healthy upstream
+  // reconnect from a wedged one. The transport is replaced on each reconnect, so
+  // re-subscribe whenever it changes; the old subscription dies with it.
+  function watchUpstreamRecovery() {
+    const app = document.querySelector('pluslife-app');
+    const pl = app && app.pluslife;
+    if (!pl || typeof pl.subscribeRecovery !== 'function') {
+      if (!pl) {
+        state.recoveryHost = null;
+        state.upstreamRecovering = false;
+      }
+      return;
+    }
+    if (state.recoveryHost === pl) return;
+    state.recoveryHost = pl;
+    state.upstreamRecovering = false;
+    try {
+      state.recoverySub = pl.subscribeRecovery((busy) => {
+        if (!!busy === state.upstreamRecovering) return;
+        state.upstreamRecovering = !!busy;
+        state.upstreamRecoveringSince = busy ? Date.now() : 0;
+        log(`upstream recovery ${busy ? 'started' : 'finished'}`);
+      });
+      log('watching upstream recovery');
+    } catch (err) {
+      log('could not subscribe to upstream recovery', err && err.message);
+    }
+  }
+
   function stallWatchdog() {
     const c = controller();
     if (!c || c.state !== 2) {
       // Only a running test can stall. Anything else re-arms the watchdog.
-      state.dataAt = 0;
+      state.dataAt = '';
       state.seenAt = 0;
       state.salvaged = false;
       state.recoveries = 0;
@@ -532,7 +692,7 @@
     }
 
     const now = Date.now();
-    const at = lastDataAt(c);
+    const at = dataToken(c);
     if (at !== state.dataAt || !state.seenAt) {
       // Fresh data (or the first look at this test): the link is alive, so a
       // recovered stall re-arms for the next one.
@@ -573,6 +733,7 @@
       restoreTestType();
       saveOnComplete();
       updateKeepAwake();
+      watchUpstreamRecovery();
       stallWatchdog();
       unwedgeConnection();
     } catch (err) {
@@ -595,14 +756,44 @@
   function simulateStall() {
     const app = document.querySelector('pluslife-app');
     const pl = app && app.pluslife;
-    if (!pl || !pl.notificationCharacteristic) {
+    const char = notifyCharOf(pl);
+    if (!char) {
       return Promise.resolve({ ok: false, reason: 'not connected over Bluetooth' });
     }
     log('DEBUG: stopping notifications to simulate a silent stall');
-    return Promise.resolve(pl.notificationCharacteristic.stopNotifications())
+    return Promise.resolve(char.stopNotifications())
       .then(() => ({ ok: true }))
       .catch((err) => ({ ok: false, reason: (err && err.message) || 'stopNotifications failed' }));
   }
+
+  // Keep upstream's service worker from reloading the page mid-test.
+  //
+  // Since October the page reloads itself as soon as a newly deployed service
+  // worker takes over ("controllerchange"), so that visitors get the new release
+  // -- unless someone has already started using the page, which it detects as a
+  // pointerdown or keydown on window. A reload mid-test is ruinous here: it
+  // unmounts the controller, so the collected curve is gone, the dock is left
+  // running a test the page no longer knows about, and on reconnect the app
+  // refuses to normalize because it joined the test late. It is also exactly
+  // what this wrapper invites, because nobody touches the window during a
+  // 35-minute unattended run and our own clicks are synthesized MouseEvents,
+  // which are neither of the two events it looks for. #12 is this happening.
+  //
+  // So say what is true: this page is in use. One synthetic pointerdown on
+  // window sets upstream's flag through its own documented mechanism, and its
+  // listener is {once: true}, so this consumes it and nothing else changes. The
+  // next launch picks up the new release the ordinary way, at a moment when no
+  // test is running.
+  function claimPageInUse() {
+    try {
+      const Ctor = typeof PointerEvent === 'function' ? PointerEvent : Event;
+      window.dispatchEvent(new Ctor('pointerdown', { bubbles: true, cancelable: true }));
+      log('marked the page as in use, so a new release cannot reload it mid-test');
+    } catch (err) {
+      log('could not mark the page as in use', err && err.message);
+    }
+  }
+  claimPageInUse();
 
   window.__pluslife = { tick, saveNow, simulateStall, deepQueryAll };
   log('automation installed');

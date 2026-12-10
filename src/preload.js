@@ -16,6 +16,24 @@ if (process.argv.includes('--pluslife-expert')) {
   }
 }
 
+// Pin the page to English.
+//
+// The app became bilingual (en/de) in October 2026. Left to itself it picks the
+// language from localStorage 'locale', else from navigator.language -- so on a
+// German-configured Mac it renders German, and the automation, which finds
+// "Connect via Bluetooth", "Continue" and "Reconnect" by their English labels,
+// silently stops driving anything. Pinning the key the app reads itself (it also
+// sets documentElement.lang from it, which is what Shoelace localizes against)
+// keeps those labels predictable no matter how the host is configured.
+//
+// The save-on-completion export is deliberately not in that list: it matches on
+// "JSON", which every locale's label contains.
+try {
+  localStorage.setItem('locale', 'en');
+} catch {
+  /* as above */
+}
+
 contextBridge.exposeInMainWorld('plBridge', {
   getConfig: () => ipcRenderer.invoke('pluslife:getConfig'),
   setConfig: (patch) => ipcRenderer.invoke('pluslife:setConfig', patch),

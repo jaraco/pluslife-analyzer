@@ -62,8 +62,16 @@ function elog(...args) {
 }
 
 // Regex used to recognize the dock the first time, before we have a remembered id.
+// The terms come from upstream's own requestDevice() filters, which widened in
+// October 2026 when PM003/PM005 support landed: it now advertises the names
+// Pluslife-PM001, PSJA-PM001, Pluslife-PM003, PSJA-PM003 and accepts the
+// prefixes PM, Pluslife, PSJA and AXK_AT. A PSJA- or AXK_AT- dock matched none
+// of our old terms, which dropped it to the "only one candidate" path or the
+// 4-second take-the-first fallback -- fine alone on a desk, wrong in a room with
+// other Bluetooth devices.
 const DEVICE_NAME_HINT = new RegExp(
-  process.env.PLUSLIFE_DEVICE_HINT || 'pluslife|minidock|mini dock|mira|mhealth|health',
+  process.env.PLUSLIFE_DEVICE_HINT ||
+    'pluslife|psja|axk_at|\\bpm0*\\d{3}\\b|minidock|mini dock|mira|mhealth|health',
   'i',
 );
 
