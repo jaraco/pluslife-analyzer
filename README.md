@@ -38,6 +38,17 @@ tail -f "$HOME/Library/Application Support/pluslife-analyzer/pluslife-debug.log"
 For pure UI work without touching Bluetooth, `npm run start:ui` runs a plain
 in-terminal build with auto-connect disabled.
 
+### Tests
+
+```bash
+npm test
+```
+
+Hermetic checks for `src/automation.js` — no Electron, no network, no dock. They
+load the module under a fake DOM and a controllable clock, and cover the parts that
+depend on upstream's shape: keep-awake state transitions, the stall threshold,
+mid-test export, and the recovery stand-off. Run them before tagging a release.
+
 ### macOS Bluetooth & TCC
 
 macOS kills any process that touches Bluetooth unless its **code-signed**
@@ -52,14 +63,90 @@ terminal, that's the terminal, not Electron. So a plain `electron .` crashes
   and use a re-signed dev binary (`scripts/patch-dev-plist.sh` adds the key and
   re-seals the signature). First connect prompts for Bluetooth permission.
 
-## Build a double-clickable app
+## Build and install
 
 ```bash
+npm install
+npm test
 npm run dist
 ```
 
-Produces a `.dmg` / `.zip` under `dist/`. (The app is unsigned; first launch
-needs right-click → Open, or an ad-hoc/Developer-ID signature.)
+`npm run dist` produces `dist/Pluslife Analyzer-<version>-arm64.dmg` and
+`…-arm64-mac.zip`, plus the bundle it packaged them from at
+`dist/mac-arm64/Pluslife Analyzer.app`.
+
+It signs with whatever code-signing identity is in the keychain — currently
+`Apple Development: jaraco@jaraco.com (BW52MG4LE6)`, team `52Z4U4C549` — applying
+a hardened runtime and a trusted timestamp. `security find-identity -v -p codesigning`
+lists what is available.
+
+Install by replacing the copy in `/Applications`:
+
+```bash
+osascript -e 'quit app "Pluslife Analyzer"' 2>/dev/null
+rm -rf "/Applications/Pluslife Analyzer.app"
+ditto "dist/mac-arm64/Pluslife Analyzer.app" "/Applications/Pluslife Analyzer.app"
+```
+
+Use `ditto` rather than `cp -R`: it preserves the extended attributes that carry
+nested code signatures. Dragging the app out of the `.dmg` in Finder is equivalent.
+
+### Verify the install
+
+```bash
+codesign --verify --deep --strict "/Applications/Pluslife Analyzer.app" && echo "signature OK"
+codesign -d -r- "/Applications/Pluslife Analyzer.app" 2>&1 | grep designated
+```
+
+The designated requirement must name the **certificate**:
+
+```
+designated => identifier "com.jaraco.pluslife-analyzer" and anchor apple generic
+  and certificate leaf[subject.CN] = "Apple Development: jaraco@jaraco.com (BW52MG4LE6)" …
+```
+
+**An ad-hoc signature is not good enough here.** Ad-hoc signing (`codesign --sign -`)
+yields a `cdhash`-based requirement instead — a hash of that one binary. macOS binds
+the Bluetooth TCC grant to the designated requirement, so an ad-hoc install
+re-prompts for Bluetooth permission after *every* rebuild, where the
+certificate-based requirement survives upgrades untouched. For an app whose entire
+purpose is holding a Bluetooth link unattended for 35 minutes, that is the
+difference between a working install and a quietly broken one.
+
+Gatekeeper (`spctl -a -t exec -vv`) reports `rejected` either way, because an Apple
+Development certificate is not a distribution identity. That is expected and
+harmless; first launch needs right-click → Open.
+
+### If the build fails while signing
+
+electron-builder requests a separate trusted timestamp for each of the ~220
+`locale.pak` files in the Electron framework. On a slow or intermittent connection
+some of those requests do not complete and the build dies with:
+
+```
+locale.pak: A timestamp was expected but was not found.
+```
+
+The file named differs run to run, which is the tell that it is the connection and
+not the file. Re-running usually clears it. If it keeps failing, sign the bundle
+electron-builder already assembled in a single `--deep` pass, which needs dozens of
+timestamps rather than hundreds:
+
+```bash
+for a in CodeDirectory CodeSignature CodeRequirements CodeRequirements-1 CodeEntitlements; do
+  find "dist/mac-arm64/Pluslife Analyzer.app" -type f \
+    -exec xattr -d "com.apple.cs.$a" {} \; 2>/dev/null
+done
+codesign --force --deep --options runtime \
+  --sign "Apple Development: jaraco@jaraco.com (BW52MG4LE6)" \
+  --entitlements node_modules/app-builder-lib/templates/entitlements.mac.plist \
+  --timestamp "dist/mac-arm64/Pluslife Analyzer.app"
+```
+
+The loop clears the partial per-file signatures the failed run left behind;
+without it the bundle seals over a half-signed tree. Note that this signs the
+`.app` only — any `.dmg`/`.zip` in `dist/` will be missing or stale, so install
+from `dist/mac-arm64/` as above, then verify.
 
 ## How it works
 
@@ -99,7 +186,8 @@ folder (default `~/Downloads`):
 
 - `PLUSLIFE_URL` — override the app URL (e.g. a pinned local copy).
 - `PLUSLIFE_DEVICE_HINT` — regex to recognize your dock by advertised name on
-  first connect (default matches `pluslife|minidock|mira|mhealth|health`).
+  first connect (default matches
+  `pluslife|psja|axk_at|\bpm0*\d{3}\b|minidock|mini dock|mira|mhealth|health`).
 - `PLUSLIFE_DOWNLOAD_DIR` — where result artifacts are saved (default `~/Downloads`).
 - `PLUSLIFE_EXPERT=0` — don't enable the app's expert mode (disables JSON export).
 - `PLUSLIFE_DEBUG=1` — verbose logging.
@@ -127,8 +215,8 @@ Verified on a real dock:
 
 Implemented, verify on your next test cycle:
 
-- **Last test-type memory** — the app resets the selected kit (`_selectedKit`)
-  every load, so it's never remembered. Featured kits render as `<sl-button>`s
+- **Last test-type memory** — the app resets the selected kit on every load,
+  so it's never remembered. Featured kits render as `<sl-button>`s
   (the selected one is `variant="primary"`); the rest live behind an "Other..."
   dropdown. We persist the chosen kit by name and re-apply it (clicking the button
   or picking from the dropdown). It only appears on the pre-test selection screen,
@@ -210,6 +298,18 @@ Stall, recovery and salvage lines are always written to
 `--pluslife-debug`, since a stall is by definition something nobody was watching.
 
 ## Relationship to virus.sucks
+
+Upstream ships no versioned releases, so the `mirror` branch keeps dated
+snapshots of the deployed site — one commit per capture, nothing else, so each
+diff is upstream's change alone. Take a new one with:
+
+```bash
+npm run capture-mirror
+```
+
+It reads the Workbox precache manifest from the live `/sw.js`, fetches every listed
+file, and verifies each against the MD5 recorded in the manifest, so a snapshot is
+self-verifying and a partial capture fails loudly rather than landing silently.
 
 This wrapper loads the upstream app as-is and is not affiliated with it. Two of
 the four fixes (auto-reconnect to a known device via `getDevices()`, and
